@@ -249,6 +249,26 @@ npx ts-node --esm recover.ts
 
 The script will print the transaction hash and wait for the receipt.
 
+Before it broadcasts anything, the script runs two preflight checks and **aborts without
+spending any gas** if either fails:
+
+1. **Authorization freshness** — compares the account nonce the authorization was signed
+   for against the compromised EOA's current nonce. If the account has sent a transaction
+   since Phase 4, the authorization is dead; the script stops and tells you to re-run
+   Phase 4 for a fresh signature.
+2. **Dry-run simulation** — simulates the full type-4 transaction against the read RPC
+   (never the execution relay). If a call in the batch would revert — an asset already
+   drained, bad encoding — it stops and names the offending call so you can remove it
+   from `CALLS`.
+
+   Some RPCs silently ignore the EIP-7702 authorization on `eth_call`, which would make
+   the simulation trivially "succeed" against the still-codeless EOA. The script probes
+   for this first and, when it detects it, downgrades to an explicit `SKIPPED —
+   broadcasting UNVERIFIED` warning rather than reporting a false pass. It never blocks
+   a valid recovery on an RPC limitation. As measured by `test/rpc-7702-support.mjs`,
+   14 of the 18 registry chains simulate properly; **Ronin, Avalanche, Blast and Zora do
+   not** — on those, check `CALLS` against current balances before broadcasting.
+
 For multiple chains, run the script once per chain with its own authorization and calls.
 
 ---
