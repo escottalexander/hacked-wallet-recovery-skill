@@ -56,6 +56,9 @@ boundary, embedded in both the recovery script and the signer.
 | `references/recover-template.ts` | Annotated recovery script template (viem) the agent fills in |
 | `references/nft-discovery.md` | Finding NFT token IDs and encoding ERC-721 / ERC-1155 transfers |
 | `test/e2e-fork.sh` | End-to-end test against real mainnet delegate bytecode on a local fork |
+| `test/e2e-preflight-fork.sh` | Fork test for the preflight abort paths — verifies no gas is spent |
+| `test/preflight.mjs` | Fast preflight test against a mock RPC (no Foundry, no network) |
+| `test/rpc-7702-support.mjs` | Audits which registry RPCs apply EIP-7702 delegations to `eth_call` |
 
 ## Prerequisites
 

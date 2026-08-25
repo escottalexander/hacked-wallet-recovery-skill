@@ -14,6 +14,7 @@
 import {
   createPublicClient,
   createWalletClient,
+  decodeErrorResult,
   encodeFunctionData,
   encodeAbiParameters,
   http,
@@ -172,6 +173,67 @@ const DELEGATE_ABI = parseAbi([
   "function nonces(address authorizer) view returns (uint256)",
 ]);
 
+// Custom errors the delegate can revert with. Used to turn a preflight simulation
+// failure into a plain-language reason instead of an opaque hex blob.
+const DELEGATE_ERRORS = parseAbi([
+  "error CallFailed(uint256 index, address to, uint256 value, bytes data, bytes reason)",
+  "error IntentExpired(uint256 deadline, uint256 nowTs)",
+  "error InvalidNonce(address signer, uint256 expected, uint256 provided)",
+  "error InvalidSignature()",
+]);
+
+// viem nests the RPC's revert payload at different depths across 2.x minor versions
+// (CallExecutionError -> ExecutionRevertedError -> RpcRequestError, and variations).
+// Walk the cause chain — bounded — and return the first hex data string we find.
+function findRevertData(err: any, depth = 0): Hex | null {
+  if (!err || typeof err !== "object" || depth > 10) return null;
+  for (const candidate of [err.data, err.error?.data, err.cause?.data]) {
+    if (typeof candidate === "string" && candidate.startsWith("0x") && candidate.length > 2) {
+      return candidate as Hex;
+    }
+    if (candidate && typeof candidate === "object" && typeof candidate.data === "string" && candidate.data.startsWith("0x") && candidate.data.length > 2) {
+      return candidate.data as Hex;
+    }
+  }
+  return findRevertData(err.cause, depth + 1) ?? findRevertData(err.error, depth + 1);
+}
+
+// Turn a failed simulation into a one-line human explanation.
+// Returns null when there is NO revert data at all — that means the RPC simply
+// could not simulate the call (many public RPCs cannot handle type-4 txs), which
+// is NOT evidence that the recovery would fail.
+function decodeDelegateRevert(err: any): string | null {
+  const data = findRevertData(err);
+  if (!data) return null;
+
+  let decoded: { errorName: string; args?: readonly unknown[] };
+  try {
+    decoded = decodeErrorResult({ abi: DELEGATE_ERRORS, data }) as any;
+  } catch {
+    return `The batch reverted with data this script does not recognize (${data.slice(0, 34)}...). ` +
+           `Decode it against the target contract to see why.`;
+  }
+
+  const args = (decoded.args ?? []) as any[];
+  switch (decoded.errorName) {
+    case "CallFailed":
+      return `Call #${args[0]} in the batch (to ${args[1]}) reverted, which reverts the whole batch. ` +
+             `That asset is most likely already drained, or its call data is wrong — ` +
+             `remove that entry from CALLS and re-run.`;
+    case "IntentExpired":
+      return `The recovery intent expired (deadline ${args[0]}, chain time ${args[1]}). ` +
+             `Rebuild the intent with a later deadline (or 0 for no expiry).`;
+    case "InvalidNonce":
+      return `Intent nonce mismatch for authorizer ${args[0]}: the delegate expects ${args[1]}, ` +
+             `this script signed ${args[2]}. A recovery already ran with this nonce — re-run the script to re-read it.`;
+    case "InvalidSignature":
+      return `The delegate rejected the operator's intent signature. The signing operator must match ` +
+             `the authorizer, the chain ID, and the compromised address used as verifyingContract.`;
+    default:
+      return `The batch reverted with ${decoded.errorName}.`;
+  }
+}
+
 // EIP-712 type hash for a single Call struct
 const CALL_TYPEHASH = keccak256(stringToHex("Call(address to,uint256 value,bytes data)"));
 
@@ -237,6 +299,30 @@ async function main() {
 
   const chain = defineChain({ id: CHAIN_ID, name: `chain-${CHAIN_ID}`, nativeCurrency: { name: "ETH", symbol: "ETH", decimals: 18 }, rpcUrls: { default: { http: [RPC_URL] } } });
   const publicClient = createPublicClient({ chain, transport: http(RPC_URL) });
+
+  // ── Preflight 1: authorization freshness ──────────────────────────────────
+  // The EIP-7702 authorization is bound to the compromised EOA's *account nonce*
+  // at signing time. If anyone (the attacker included) sent a transaction from
+  // that account since Phase 4, the nonce moved and the authorization is dead —
+  // the tx would be mined, the delegation silently skipped, and the gas burned.
+  const compromisedNonce = await publicClient
+    .getTransactionCount({ address: COMPROMISED_ADDRESS, blockTag: "pending" })
+    .catch(() => null);
+  if (compromisedNonce !== null && AUTHORIZATION.nonce !== BigInt(compromisedNonce)) {
+    throw new Error(
+      `Authorization is STALE — NOT broadcasting (no gas spent).\n` +
+      `  signed for account nonce: ${AUTHORIZATION.nonce}\n` +
+      `  current account nonce:    ${compromisedNonce}\n` +
+      `The compromised account has sent a transaction since the authorization was signed, so the ` +
+      `authorization can no longer take effect. Re-run Phase 4 (cast wallet sign-auth) to get a fresh ` +
+      `signature and paste the new value into AUTHORIZATION_HEX.`
+    );
+  }
+  console.log(
+    compromisedNonce === null
+      ? "Preflight 1/2 (authorization freshness): SKIPPED — RPC did not return an account nonce."
+      : `Preflight 1/2 (authorization freshness): OK — authorization matches account nonce ${compromisedNonce}.`
+  );
 
   // Read the operator's current intent nonce from the compromised EOA's storage.
   // Nonce is stored in the delegate's unstructured mapping: keccak256(abi.encode(operator, STORAGE_SLOT))
@@ -318,6 +404,67 @@ async function main() {
   }
 
   const fees = await publicClient.estimateFeesPerGas().catch(() => null);
+
+  // ── Preflight 2: dry-run the whole batch ──────────────────────────────────
+  // Simulate the exact type-4 call (authorization included) against the READ RPC —
+  // never the private execution relay. Costs nothing and catches a call that would
+  // revert the batch (asset already drained, bad encoding) before gas is spent.
+  //
+  // Note the EIP-7702 rule that makes this work: the authority is the compromised EOA,
+  // not the sender, so the authorization nonce must equal that account's nonce exactly
+  // — which Preflight 1 just checked.
+  //
+  // First, a canary. Some nodes silently DROP `authorizationList` on eth_call instead
+  // of erroring (measured across the registry's read RPCs by test/rpc-7702-support.mjs).
+  // On those, simulating the batch returns an empty success from the still-codeless EOA
+  // — a false "OK" that is worse than no check at all. So probe with a view call only
+  // the delegate can answer: 32 bytes back means calls really are hitting delegate code.
+  const delegationApplies = await publicClient
+    .call({
+      to: COMPROMISED_ADDRESS,
+      data: encodeFunctionData({
+        abi: DELEGATE_ABI,
+        functionName: "nonces",
+        args: [operatorAccount.address],
+      }),
+      account: operatorAccount.address,
+      type: "eip7702",
+      authorizationList: [AUTHORIZATION],
+    } as any)
+    .then((r: any) => typeof r?.data === "string" && r.data.length === 66)
+    .catch(() => false);
+
+  if (!delegationApplies) {
+    // The RPC won't apply the delegation, so any simulation result is meaningless.
+    // That is a limitation of the RPC, not a failing recovery — don't block it.
+    console.warn(
+      "Preflight 2/2 (dry-run simulation): SKIPPED — this RPC does not apply EIP-7702 " +
+      "authorizations to eth_call, so the batch cannot be simulated here. Broadcasting " +
+      "UNVERIFIED: if a call in the batch reverts, the whole recovery reverts and the gas is spent."
+    );
+  } else {
+    try {
+      await publicClient.call({
+        to: COMPROMISED_ADDRESS,
+        data: recoverCalldata,
+        account: operatorAccount.address,
+        type: "eip7702",
+        authorizationList: [AUTHORIZATION],
+      } as any);
+      console.log("Preflight 2/2 (dry-run simulation): OK — the batch executes cleanly.");
+    } catch (err: any) {
+      const reason = decodeDelegateRevert(err);
+      if (reason) {
+        throw new Error(
+          `Preflight simulation reverted — NOT broadcasting (no gas spent).\n  ${reason}`
+        );
+      }
+      console.warn(
+        "Preflight 2/2 (dry-run simulation): SKIPPED — the RPC rejected the simulation " +
+        "without a revert reason. Proceeding to broadcast."
+      );
+    }
+  }
 
   // Broadcast the EIP-7702 transaction via the execution RPC.
   const walletClient = createWalletClient({
